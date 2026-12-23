@@ -188,6 +188,7 @@ cdef _Element _makeSubElement(_Element parent, tag, text, tail,
     c_node = _createElement(c_doc, name_utf)
     if c_node is NULL:
         raise MemoryError()
+    _changed(parent._c_node, c_node)
     tree.xmlAddChild(parent._c_node, c_node)
 
     try:
@@ -520,6 +521,8 @@ cdef int _replaceNodeByChildren(_Document doc, xmlNode* c_node) except -1:
     # NOTE: this does not deallocate the node, just unlink it!
     cdef xmlNode* c_parent
     cdef xmlNode* c_child
+    _changed(c_node.parent, NULL)
+    _changed(c_node, NULL)
     if c_node.children is NULL:
         tree.xmlUnlinkNode(c_node)
         return 0
@@ -612,6 +615,7 @@ cdef int _setAttributeValue(_Element element, key, value) except -1:
         c_ns = NULL
     else:
         c_ns = element._doc._findOrBuildNodeNs(element._c_node, _xcstr(ns), NULL, 1)
+    _changed(element._c_node.parent, element._c_node)
     tree.xmlSetNsProp(element._c_node, c_ns, c_tag, c_value)
     return 0
 
@@ -627,6 +631,7 @@ cdef int _delAttributeFromNsName(xmlNode* c_node, const_xmlChar* c_href, const_x
     if c_attr is NULL:
         # XXX free namespace that is not in use..?
         return -1
+    _changed(c_node.parent, c_node)
     tree.xmlRemoveProp(c_attr)
     return 0
 
@@ -1089,6 +1094,7 @@ cdef int _removeNode(_Document doc, xmlNode* c_node) except -1:
     """
     cdef xmlNode* c_next
     c_next = c_node.next
+    _changed(c_node.parent, c_node)
     tree.xmlUnlinkNode(c_node)
     _moveTail(c_next, c_node)
     if not attemptDeallocation(c_node):
@@ -1309,6 +1315,7 @@ cdef int _replaceSlice(_Element parent, xmlNode* c_node,
             # move element and tail over
             c_source_doc = element._c_node.doc
             c_next = element._c_node.next
+            _moving(element._c_node, c_node.parent)
             tree.xmlAddPrevSibling(c_node, element._c_node)
             _moveTail(c_next, element._c_node)
 
@@ -1369,6 +1376,7 @@ cdef int _appendChild(_Element parent, _Element child) except -1:
         raise ValueError("cannot append parent to itself")
     # store possible text node
     c_next = c_node.next
+    _moving(c_node, parent._c_node)
     # move node itself
     tree.xmlUnlinkNode(c_node)
     # do not call xmlAddChild() here since it would deep-traverse the tree
@@ -1389,6 +1397,7 @@ cdef int _prependChild(_Element parent, _Element child) except -1:
         raise ValueError("cannot append parent to itself")
     # store possible text node
     c_next = c_node.next
+    _moving(c_node, parent._c_node)
     # move node itself
     c_child = _findChildForwards(parent._c_node, 0)
     if c_child is NULL:
@@ -1424,6 +1433,7 @@ cdef int _addSibling(_Element element, _Element sibling, bint as_next) except -1
     # store possible text node
     c_next = c_node.next
     # move node itself
+    _moving(c_node, element._c_node.parent)
     if as_next:
         # must insert after any tail text
         c_next_node = _nextElement(element._c_node)

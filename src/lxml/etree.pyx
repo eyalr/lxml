@@ -819,6 +819,54 @@ cdef class DocInfo:
         return _dtdFactory(self._doc._c_doc.extSubset)
 
 
+# One-way structural notifications. No callbacks, retained XML nodes, or
+# global registry. Each watched root owns at most one current subscription.
+# Bulk libxml operations can bypass our mutators, so fence them separately.
+cdef unsigned long long _bulk_revision = 0
+
+cdef inline void _bulk_change() noexcept:
+    global _bulk_revision
+    _bulk_revision += 1
+
+
+@cython.final
+cdef class _ShapeGuard:
+    cdef tuple rules
+    cdef unsigned long long revision
+    cdef bint revoked
+
+    @property
+    def valid(self):
+        return not self.revoked and self.revision == _bulk_revision
+
+
+cdef inline void _changed(xmlNode* parent, xmlNode* child) noexcept:
+    # NULL child means any name, e.g. a rename or promotion of children.
+    cdef int depth = 0
+    cdef _ShapeGuard guard
+    cdef object rule
+    cdef bytes name
+    while parent != NULL and parent.type == tree.XML_ELEMENT_NODE and depth < 4:
+        if parent._private != NULL:
+            guard = (<_Element>parent._private)._shape_guard
+            if guard is not None and not guard.revoked and depth < len(guard.rules):
+                rule = guard.rules[depth]
+                if rule is None or child == NULL or child.name == NULL:
+                    guard.revoked = True
+                else:
+                    for name in <tuple>rule:
+                        if cstring_h.strcmp(<const char*>child.name, _cstr(name)) == 0:
+                            guard.revoked = True
+                            break
+        depth += 1
+        parent = parent.parent
+
+
+cdef inline void _moving(xmlNode* child, xmlNode* dest) noexcept:
+    _changed(child.parent, child)
+    _changed(dest, child)
+
+
 @cython.no_gc_clear
 cdef public class _Element [ type LxmlElementType, object LxmlElement ]:
     """Element class.
@@ -831,6 +879,31 @@ cdef public class _Element [ type LxmlElementType, object LxmlElement ]:
     cdef _Document _doc
     cdef xmlNode* _c_node
     cdef object _tag
+    cdef _ShapeGuard _shape_guard
+
+    def _watch_structure(self, tuple rules not None):
+        """Observe up to four levels of child identity, tag and attribute edits.
+
+        Each level uses None for all names or a tuple of byte local names.
+        Token validity is monotone. Another filter supersedes prior watchers.
+        Text is intentionally excluded. For completed, single-writer trees.
+        """
+        cdef _ShapeGuard guard = self._shape_guard
+        if type(rules) is not tuple or not 1 <= len(rules) <= 4:
+            raise ValueError("expected one to four levels")
+        for rule in rules:
+            if rule is not None:
+                if type(rule) is not tuple or any(type(n) is not bytes for n in rule):
+                    raise TypeError("expected tuple of byte names")
+        if guard is not None:
+            if not guard.revoked and guard.revision == _bulk_revision and guard.rules == rules:
+                return guard
+            guard.revoked = True
+        guard = _ShapeGuard()
+        guard.rules = rules
+        guard.revision = _bulk_revision
+        self._shape_guard = guard
+        return guard
 
     def _init(self):
         """_init(self)
@@ -884,6 +957,8 @@ cdef public class _Element [ type LxmlElementType, object LxmlElement ]:
             c_source_doc = element._c_node.doc
             c_next = element._c_node.next
             _removeText(c_node.next)
+            _changed(c_node.parent, c_node)
+            _moving(element._c_node, c_node.parent)
             tree.xmlReplaceNode(c_node, element._c_node)
             _moveTail(c_next, element._c_node)
             moveNodeToDocument(self._doc, c_source_doc, element._c_node)
@@ -1033,6 +1108,7 @@ cdef public class _Element [ type LxmlElementType, object LxmlElement ]:
         # remove all attributes
         c_attr = c_node.properties
         if c_attr:
+            _changed(c_node.parent, c_node)
             c_node.properties = NULL
             tree.xmlFreePropList(c_attr)
         # remove all subelements
@@ -1063,6 +1139,7 @@ cdef public class _Element [ type LxmlElementType, object LxmlElement ]:
             raise ValueError("cannot append parent to itself")
         c_source_doc = element._c_node.doc
         c_next = element._c_node.next
+        _moving(element._c_node, c_node.parent)
         tree.xmlAddPrevSibling(c_node, element._c_node)
         _moveTail(c_next, element._c_node)
         moveNodeToDocument(self._doc, c_source_doc, element._c_node)
@@ -1082,6 +1159,7 @@ cdef public class _Element [ type LxmlElementType, object LxmlElement ]:
         if c_node.parent is not self._c_node:
             raise ValueError, "Element is not a child of this node."
         c_next = element._c_node.next
+        _changed(c_node.parent, c_node)
         tree.xmlUnlinkNode(c_node)
         _moveTail(c_next, c_node)
         # fix namespace declarations
@@ -1112,6 +1190,8 @@ cdef public class _Element [ type LxmlElementType, object LxmlElement ]:
         c_old_next = c_old_node.next
         c_new_next = c_new_node.next
         c_source_doc = c_new_node.doc
+        _changed(c_old_node.parent, c_old_node)
+        _moving(c_new_node, c_old_node.parent)
         tree.xmlReplaceNode(c_old_node, c_new_node)
         _moveTail(c_new_next, c_new_node)
         _moveTail(c_old_next, c_old_node)
@@ -1140,6 +1220,7 @@ cdef public class _Element [ type LxmlElementType, object LxmlElement ]:
             else:
                 _tagValidOrRaise(name)
             self._tag = value
+            _changed(self._c_node.parent, NULL)
             tree.xmlNodeSetName(self._c_node, _xcstr(name))
             if ns is None:
                 self._c_node.ns = NULL
@@ -2626,6 +2707,7 @@ cdef class _Attrib:
         _assertValidNode(self._element)
         c_attrs = self._element._c_node.properties
         if c_attrs:
+            _changed(self._element._c_node.parent, self._element._c_node)
             self._element._c_node.properties = NULL
             tree.xmlFreePropList(c_attrs)
 

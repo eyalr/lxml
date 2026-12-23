@@ -1384,6 +1384,7 @@ cdef class _FeedParser(_BaseParser):
         cdef const_char* c_encoding
         cdef int buffer_len
         cdef int error
+        _bulk_change()
         cdef bint recover = self._parse_options & xmlparser.XML_PARSE_RECOVER
 
         if isinstance(data, bytes):
@@ -1493,6 +1494,7 @@ cdef class _FeedParser(_BaseParser):
         the ``feed()`` method.  It should only be called when using the feed
         parser interface, all other usage is undefined.
         """
+        _bulk_change()
         if not self._feed_parser_running:
             raise XMLSyntaxError("no element found",
                                  xmlerror.XML_ERR_INTERNAL_ERROR, 0, 0,

@@ -66,6 +66,7 @@ cdef _strip_attributes(xmlNode* c_node, _MultiTagMatcher matcher):
         while c_attr is not NULL:
             c_next_attr = c_attr.next
             if matcher.matchesAttribute(c_attr):
+                _changed(c_node.parent, c_node)
                 tree.xmlRemoveProp(c_attr)
             c_attr = c_next_attr
     tree.END_FOR_EACH_ELEMENT_FROM(c_node)
@@ -129,6 +130,7 @@ cdef _strip_elements(_Document doc, xmlNode* c_node, _MultiTagMatcher matcher,
         while c_child is not NULL:
             c_next = _nextElement(c_child)
             if matcher.matches(c_child):
+                _changed(c_node, c_child)
                 if c_child.type == tree.XML_ELEMENT_NODE:
                     if not with_tail:
                         tree.xmlUnlinkNode(c_child)
@@ -209,6 +211,7 @@ cdef _strip_tags(_Document doc, xmlNode* c_node, _MultiTagMatcher matcher):
                 c_child = c_next
             else:
                 c_next = _nextElement(c_child)
+                _changed(c_node, c_child)
                 tree.xmlUnlinkNode(c_child)
                 attemptDeallocation(c_child)
                 c_child = c_next
