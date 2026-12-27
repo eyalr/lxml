@@ -117,9 +117,9 @@ class TestShapeGuard(unittest.TestCase):
             list(parser.read_events())
 
     def test_moving_watched_root_into_unfinished_document(self):
-        subtree = etree.XML('<subtree><row/></subtree>')
-        guard = subtree._watch_structure(self.rules)
         parser = etree.XMLPullParser(events=('end',))
+        subtree = etree.XML('<subtree><row/></subtree>', parser)
+        guard = subtree._watch_structure(self.rules)
         parser.feed('<root><container/>')
         container = next(parser.read_events())[1]
         container.append(subtree)
@@ -127,6 +127,21 @@ class TestShapeGuard(unittest.TestCase):
         parser.feed('</root>')
         root = parser.close()
         self.assertIs(root[0][0], subtree)
+        self.assertTrue(subtree._watch_structure(self.rules).valid)
+
+    def test_moving_watched_root_between_parser_configurations(self):
+        parser = etree.XMLParser()
+        subtree = etree.XML('<subtree><row/></subtree>', parser)
+        guard = subtree._watch_structure(self.rules)
+        same_parser = etree.XML('<same/>', parser)
+        same_parser.append(subtree)
+        self.assertTrue(guard.valid)
+
+        other_parser = etree.XMLParser()
+        other = etree.XML('<other/>', other_parser)
+        other.append(same_parser)
+        self.assertIs(subtree.getroottree().parser, other_parser)
+        self.assertFalse(guard.valid)
         self.assertTrue(subtree._watch_structure(self.rules).valid)
 
     def test_xinclude_scope_after_move_and_during_resolver(self):
@@ -137,14 +152,15 @@ class TestShapeGuard(unittest.TestCase):
                 during.append(moved._watch_structure((None,)))
                 return self.resolve_string('<included/>', context)
 
+        parser = etree.XMLParser()
+        parser.resolvers.add(Resolver())
         source = etree.XML(
             '<source xmlns:xi="http://www.w3.org/2001/XInclude">'
-            '<moved><xi:include href="include.xml"/></moved></source>'
+            '<moved><xi:include href="include.xml"/></moved></source>',
+            parser,
         )
         moved = source[0]
         guard = moved._watch_structure((None,))
-        parser = etree.XMLParser()
-        parser.resolvers.add(Resolver())
         destination = etree.XML('<destination/>', parser)
         destination.append(moved)
         self.assertTrue(guard.valid)
@@ -236,6 +252,49 @@ class TestShapeGuard(unittest.TestCase):
             root._watch_structure((None,) * 5)
         with self.assertRaises(TypeError):
             root._watch_structure((('tag',),))
+
+    def test_find_unmarked_descendant(self):
+        ns = b'urn:example'
+        step = (b'entry', etree._Element)
+        prop = (b'props', etree._Element)
+        args = (ns, ((b'row', etree._Element), step), prop, (b'marker',))
+        root = etree.XML(
+            '<root xmlns="urn:example" xmlns:f="urn:foreign">'
+            '<row><entry id="a"><props/><props><marker/></props></entry></row>'
+            '<f:row><entry/></f:row><row><!-- gap --><entry id="b">'
+            '<f:props><marker/></f:props><props><f:marker/></props></entry></row>'
+            '</root>')
+        self.assertEqual(root.find_unmarked_descendant(0, *args).get('id'), 'a')
+        self.assertEqual(root.find_unmarked_descendant(-1, *args).get('id'), 'b')
+        for idx in (-3, 2):
+            with self.assertRaises(IndexError):
+                root.find_unmarked_descendant(idx, *args)
+        # A marker or retained alias after the requested position still matters.
+        props = root[2][1][1]
+        etree.SubElement(props, '{urn:example}marker')
+        self.assertIs(root.find_unmarked_descendant(0, *args), NotImplemented)
+
+        class Foreign(etree.ElementBase):
+            pass
+
+        other = Foreign()
+        other.tag = '{urn:example}entry'
+        root[2].append(other)
+        self.assertIsNone(root.find_unmarked_descendant(0, *args))
+        root[2].remove(other)
+        props.clear()
+        self.assertEqual(root.find_unmarked_descendant(0, *args).get('id'), 'a')
+
+    def test_unmarked_path_validation(self):
+        root = etree.XML('<root><child/></root>')
+        step = (b'child', etree._Element)
+        for path in ((), (step,) * 5, ((b'bad\0name', etree._Element),)):
+            with self.assertRaises(ValueError):
+                root.find_unmarked_descendant(0, b'', path, step, (b'm',))
+        with self.assertRaises(TypeError):
+            root.find_unmarked_descendant(0, b'', (step,), step, ('tag',))
+        with self.assertRaises(ValueError):
+            root.find_unmarked_descendant(0, b'', (step,), step, (b'm\0x',))
 
 
 def test_suite():

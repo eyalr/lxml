@@ -866,6 +866,96 @@ cdef bint _proxy_path_matches(xmlNode* parent, tuple path, int depth) except -1:
     return True
 
 
+cdef struct _ProxyPathStep:
+    const char* name
+    cpython.ref.PyObject* expected
+
+
+cdef struct _UnmarkedSeek:
+    _ProxyPathStep path[4]
+    _ProxyPathStep first_child
+    const char* namespace
+    const char* markers[4]
+    int path_length
+    int marker_count
+    bint reverse
+    bint marked
+    Py_ssize_t remaining
+    xmlNode* target
+
+
+cdef inline bint _seek_tag_matches(xmlNode* node, const char* namespace, const char* name) noexcept:
+    cdef const char* node_ns
+    if (node.type != tree.XML_ELEMENT_NODE or node.name[0] != <unsigned char>name[0]
+            or cstring_h.strcmp(<const char*>node.name, name)):
+        return False
+    node_ns = <const char*>_getNs(node)
+    if node_ns is NULL:
+        return namespace[0] == c'\0'
+    return node_ns == namespace or cstring_h.strcmp(node_ns, namespace) == 0
+
+
+cdef inline bint _seek_proxy_matches(xmlNode* node, cpython.ref.PyObject* expected) noexcept:
+    return not hasProxy(node) or <cpython.ref.PyObject*>cpython.ref.Py_TYPE(getProxy(node)) == expected
+
+
+cdef inline bint _seek_first_child_matches(xmlNode* parent, _UnmarkedSeek* seek) noexcept:
+    cdef xmlNode* child = parent.children
+    cdef xmlNode* marker
+    cdef int i
+    while child is not NULL:
+        if _seek_tag_matches(child, seek.namespace, seek.first_child.name):
+            if not _seek_proxy_matches(child, seek.first_child.expected):
+                return False
+            if not seek.marked:
+                marker = child.children
+                while marker is not NULL and not seek.marked:
+                    for i in range(seek.marker_count):
+                        if _seek_tag_matches(marker, seek.namespace, seek.markers[i]):
+                            seek.marked = True
+                            break
+                    marker = marker.next
+            break
+        child = child.next
+    return True
+
+
+cdef bint _seek_unmarked_path(xmlNode* parent, _UnmarkedSeek* seek, int depth) noexcept:
+    cdef xmlNode* node = parent.last if seek.reverse else parent.children
+    cdef _ProxyPathStep* step = &seek.path[depth]
+    cdef bint last_step = depth + 1 == seek.path_length
+    while node is not NULL:
+        if _seek_tag_matches(node, seek.namespace, step.name):
+            if not _seek_proxy_matches(node, step.expected):
+                return False
+            if last_step:
+                if not _seek_first_child_matches(node, seek):
+                    return False
+                if seek.target is NULL:
+                    if seek.remaining:
+                        seek.remaining -= 1
+                    else:
+                        seek.target = node
+            elif not _seek_unmarked_path(node, seek, depth + 1):
+                return False
+        node = node.prev if seek.reverse else node.next
+    return True
+
+
+cdef inline void _set_seek_step(_ProxyPathStep* step, object part) except *:
+    cdef bytes name
+    cdef object expected
+    if (type(part) is not tuple or len(part) != 2 or
+            type(part[0]) is not bytes or not isinstance(part[1], type)):
+        raise TypeError("expected (byte name, class) pairs")
+    name = part[0]
+    expected = part[1]
+    if not name or b'\0' in name:
+        raise ValueError("expected a nonempty name without NUL bytes")
+    step.name = _cstr(name)
+    step.expected = <cpython.ref.PyObject*>expected
+
+
 cdef void _revoke_shape_subtree(xmlNode* root) noexcept:
     cdef xmlNode* node = root
     cdef _ShapeGuard guard
@@ -911,7 +1001,9 @@ cdef inline void _set_proxy_document(_Element proxy, _Document doc) noexcept:
     cdef _ShapeGuard guard
     if proxy._doc is not doc:
         guard = _get_shape_guard(proxy)
-        if guard is not None and _shape_document_unstable(doc):
+        if guard is not None and (
+                proxy._doc._parser is not doc._parser or _shape_document_unstable(doc)):
+            # Unproxied descendants can use a different class lookup after adoption.
             guard.revoked = True
         proxy._doc = doc
 
@@ -975,6 +1067,67 @@ cdef public class _Element [ type LxmlElementType, object LxmlElement ]:
                     type(part[0]) is not bytes or not isinstance(part[1], type)):
                 raise TypeError("expected (byte name, class) pairs")
         return _proxy_path_matches(self._c_node, path, 0)
+
+    def find_unmarked_descendant(self, Py_ssize_t idx, bytes namespace not None,
+                                 tuple path not None, tuple first_child not None,
+                                 tuple markers not None):
+        """Find an indexed descendant on a fixed path of direct children.
+
+        Pass the namespace URI and local names as UTF-8 bytes. Each path
+        component in path and the first_child argument are (name, class)
+        pairs. Supply one to four path components and one to four marker
+        names. Only existing proxies are checked. The caller must know
+        the parser bindings for nodes without proxies.
+
+        Return None for a retained proxy of a different class,
+        or NotImplemented if any first matching child contains a direct
+        marker. Otherwise return the element at the signed index or raise
+        IndexError if the index is out of range. Scan the complete path
+        before creating the selected proxy.
+        """
+        cdef _UnmarkedSeek seek
+        cdef const char* root_ns
+        cdef int i
+        cdef bytes marker
+        _assertValidNode(self)
+        if type(namespace) is not bytes:
+            raise TypeError("expected a byte namespace URI")
+        if b'\0' in namespace:
+            raise ValueError("expected a namespace URI without NUL bytes")
+        if type(path) is not tuple or not 1 <= len(path) <= 4:
+            raise ValueError("expected one to four path components")
+        if type(markers) is not tuple or not 1 <= len(markers) <= 4:
+            raise ValueError("expected one to four marker names")
+        seek.namespace = _cstr(namespace)
+        seek.path_length = len(path)
+        for i in range(seek.path_length):
+            _set_seek_step(&seek.path[i], path[i])
+        _set_seek_step(&seek.first_child, first_child)
+        seek.marker_count = len(markers)
+        for i in range(seek.marker_count):
+            if type(markers[i]) is not bytes:
+                raise TypeError("expected byte marker names")
+            marker = markers[i]
+            if not marker or b'\0' in marker:
+                raise ValueError("expected a nonempty name without NUL bytes")
+            seek.markers[i] = _cstr(marker)
+        seek.reverse = idx < 0
+        seek.remaining = -(idx + 1) if seek.reverse else idx
+        seek.marked = False
+        seek.target = NULL
+        # Descendants commonly share the root namespace declaration.
+        # Keep the URI comparison for other prefixes and declarations.
+        if self._c_node.type == tree.XML_ELEMENT_NODE:
+            root_ns = <const char*>_getNs(self._c_node)
+            if root_ns is not NULL and not cstring_h.strcmp(root_ns, seek.namespace):
+                seek.namespace = root_ns
+        if not _seek_unmarked_path(self._c_node, &seek, 0):
+            return None
+        if seek.marked:
+            return NotImplemented
+        if seek.target is NULL:
+            raise IndexError("list index out of range")
+        return _elementFactory(self._doc, seek.target)
 
     def _watch_structure(self, tuple rules not None):
         """Observe up to four levels of child identity, tag and attribute edits.
