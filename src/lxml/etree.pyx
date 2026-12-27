@@ -819,25 +819,101 @@ cdef class DocInfo:
         return _dtdFactory(self._doc._c_doc.extSubset)
 
 
-# One-way structural notifications. No callbacks, retained XML nodes, or
-# global registry. Each watched root owns at most one current subscription.
-# Bulk libxml operations can bypass our mutators, so fence them separately.
-cdef unsigned long long _bulk_revision = 0
-
-cdef inline void _bulk_change() noexcept:
-    global _bulk_revision
-    _bulk_revision += 1
+# Watch state shares the private tag-cache slot. A token does not retain
+# that state, which may contain a tag supplied by Python.
+cdef size_t _shape_watch_count = 0
+cdef dict _shape_bulk_documents = {}
 
 
 @cython.final
 cdef class _ShapeGuard:
     cdef tuple rules
-    cdef unsigned long long revision
     cdef bint revoked
 
     @property
     def valid(self):
-        return not self.revoked and self.revision == _bulk_revision
+        return not self.revoked
+
+
+@cython.final
+@cython.no_gc_clear
+cdef class _ShapeWatch:
+    cdef _ShapeGuard guard
+    cdef object tag
+
+
+cdef inline _ShapeGuard _get_shape_guard(_Element proxy):
+    cdef object cached = proxy._tag
+    if type(cached) is _ShapeWatch:
+        return (<_ShapeWatch>cached).guard
+    return None
+
+
+cdef bint _proxy_path_matches(xmlNode* parent, tuple path, int depth) except -1:
+    # Only existing proxies can have retained an old class across a rename
+    # or document move. Never create proxies while checking the subtree.
+    cdef xmlNode* node = parent.children
+    cdef bytes name = path[depth][0]
+    cdef object expected = path[depth][1]
+    while node != NULL:
+        if node.type == tree.XML_ELEMENT_NODE and cstring_h.strcmp(
+                <const char*>node.name, _cstr(name)) == 0:
+            if node._private != NULL and type(<object>node._private) is not expected:
+                return False
+            if depth + 1 < len(path) and not _proxy_path_matches(node, path, depth + 1):
+                return False
+        node = node.next
+    return True
+
+
+cdef void _revoke_shape_subtree(xmlNode* root) noexcept:
+    cdef xmlNode* node = root
+    cdef _ShapeGuard guard
+    if not _shape_watch_count:
+        return
+    tree.BEGIN_FOR_EACH_ELEMENT_FROM(root, node, 1)
+    if node._private is not NULL:
+        guard = _get_shape_guard(<_Element>node._private)
+        if guard is not None:
+            guard.revoked = True
+    tree.END_FOR_EACH_ELEMENT_FROM(node)
+
+
+cdef void _begin_shape_bulk_change(_Document doc, xmlNode* root) except *:
+    _shape_bulk_documents[doc] = _shape_bulk_documents.get(doc, 0) + 1
+    _changed(root.parent, NULL)
+    _revoke_shape_subtree(root)
+
+
+cdef void _end_shape_bulk_change(_Document doc) noexcept:
+    count = _shape_bulk_documents[doc]
+    if count == 1:
+        del _shape_bulk_documents[doc]
+    else:
+        _shape_bulk_documents[doc] = count - 1
+
+
+cdef inline bint _shape_document_unstable(_Document doc) noexcept:
+    cdef _BaseParser parser = doc._parser
+    # DTD defaults can change without touching the affected elements.
+    if doc._c_doc.intSubset != NULL or doc._c_doc.extSubset != NULL:
+        return True
+    if parser is not None:
+        # Event parsers expose nodes while libxml2 is still building the tree.
+        if parser._push_parser_context is not None and parser._push_parser_context._doc is doc:
+            return True
+        if parser._parser_context is not None and parser._parser_context._doc is doc:
+            return True
+    return doc in _shape_bulk_documents
+
+
+cdef inline void _set_proxy_document(_Element proxy, _Document doc) noexcept:
+    cdef _ShapeGuard guard
+    if proxy._doc is not doc:
+        guard = _get_shape_guard(proxy)
+        if guard is not None and _shape_document_unstable(doc):
+            guard.revoked = True
+        proxy._doc = doc
 
 
 cdef inline void _changed(xmlNode* parent, xmlNode* child) noexcept:
@@ -846,9 +922,11 @@ cdef inline void _changed(xmlNode* parent, xmlNode* child) noexcept:
     cdef _ShapeGuard guard
     cdef object rule
     cdef bytes name
+    if not _shape_watch_count:
+        return
     while parent != NULL and parent.type == tree.XML_ELEMENT_NODE and depth < 4:
         if parent._private != NULL:
-            guard = (<_Element>parent._private)._shape_guard
+            guard = _get_shape_guard(<_Element>parent._private)
             if guard is not None and not guard.revoked and depth < len(guard.rules):
                 rule = guard.rules[depth]
                 if rule is None or child == NULL or child.name == NULL:
@@ -863,8 +941,15 @@ cdef inline void _changed(xmlNode* parent, xmlNode* child) noexcept:
 
 
 cdef inline void _moving(xmlNode* child, xmlNode* dest) noexcept:
+    cdef _Document doc
     _changed(child.parent, child)
     _changed(dest, child)
+    # A resolver can move another watched root into a bulk operation's scope.
+    if _shape_bulk_documents and dest is not NULL:
+        for doc in _shape_bulk_documents:
+            if doc._c_doc == dest.doc:
+                _revoke_shape_subtree(child)
+                break
 
 
 @cython.no_gc_clear
@@ -879,7 +964,17 @@ cdef public class _Element [ type LxmlElementType, object LxmlElement ]:
     cdef _Document _doc
     cdef xmlNode* _c_node
     cdef object _tag
-    cdef _ShapeGuard _shape_guard
+
+    def _proxy_classes_match(self, tuple path not None):
+        """Check existing proxy classes at each prefix of a local-name path."""
+        _assertValidNode(self)
+        if type(path) is not tuple or not 1 <= len(path) <= 4:
+            raise ValueError("expected one to four path components")
+        for part in path:
+            if (type(part) is not tuple or len(part) != 2 or
+                    type(part[0]) is not bytes or not isinstance(part[1], type)):
+                raise TypeError("expected (byte name, class) pairs")
+        return _proxy_path_matches(self._c_node, path, 0)
 
     def _watch_structure(self, tuple rules not None):
         """Observe up to four levels of child identity, tag and attribute edits.
@@ -887,22 +982,39 @@ cdef public class _Element [ type LxmlElementType, object LxmlElement ]:
         Each level uses None for all names or a tuple of byte local names.
         Token validity is monotone. Another filter supersedes prior watchers.
         Text is intentionally excluded. For completed, single-writer trees.
+        Declines DTD-backed documents and active parsing or bulk operations.
         """
-        cdef _ShapeGuard guard = self._shape_guard
+        global _shape_watch_count
+        cdef _ShapeGuard guard
+        cdef _ShapeWatch watch
+        _assertValidNode(self)
         if type(rules) is not tuple or not 1 <= len(rules) <= 4:
             raise ValueError("expected one to four levels")
         for rule in rules:
             if rule is not None:
                 if type(rule) is not tuple or any(type(n) is not bytes for n in rule):
                     raise TypeError("expected tuple of byte names")
-        if guard is not None:
-            if not guard.revoked and guard.revision == _bulk_revision and guard.rules == rules:
+        if _shape_document_unstable(self._doc):
+            guard = _ShapeGuard()
+            guard.revoked = True
+            return guard
+        if type(self._tag) is _ShapeWatch:
+            watch = <_ShapeWatch>self._tag
+            guard = watch.guard
+            if not guard.revoked and guard.rules == rules:
                 return guard
             guard.revoked = True
-        guard = _ShapeGuard()
-        guard.rules = rules
-        guard.revision = _bulk_revision
-        self._shape_guard = guard
+            guard = _ShapeGuard()
+            guard.rules = rules
+            watch.guard = guard
+        else:
+            guard = _ShapeGuard()
+            guard.rules = rules
+            watch = _ShapeWatch()
+            watch.guard = guard
+            watch.tag = self._tag
+            self._tag = watch
+            _shape_watch_count += 1
         return guard
 
     def _init(self):
@@ -915,6 +1027,11 @@ cdef public class _Element [ type LxmlElementType, object LxmlElement ]:
     @cython.linetrace(False)
     @cython.profile(False)
     def __dealloc__(self):
+        global _shape_watch_count
+        cdef _ShapeGuard guard = _get_shape_guard(self)
+        if guard is not None:
+            guard.revoked = True
+            _shape_watch_count -= 1
         #print("trying to free node:", <int>self._c_node)
         #displayNode(self._c_node, 0)
         if self._c_node is not NULL:
@@ -1204,6 +1321,13 @@ cdef public class _Element [ type LxmlElementType, object LxmlElement ]:
         """Element tag
         """
         def __get__(self):
+            cdef _ShapeWatch watch
+            if type(self._tag) is _ShapeWatch:
+                watch = <_ShapeWatch>self._tag
+                if watch.tag is None:
+                    _assertValidNode(self)
+                    watch.tag = _namespacedName(self._c_node)
+                return watch.tag
             if self._tag is not None:
                 return self._tag
             _assertValidNode(self)
@@ -1219,7 +1343,10 @@ cdef public class _Element [ type LxmlElementType, object LxmlElement ]:
                 _htmlTagValidOrRaise(name)
             else:
                 _tagValidOrRaise(name)
-            self._tag = value
+            if type(self._tag) is _ShapeWatch:
+                (<_ShapeWatch>self._tag).tag = value
+            else:
+                self._tag = value
             _changed(self._c_node.parent, NULL)
             tree.xmlNodeSetName(self._c_node, _xcstr(name))
             if ns is None:

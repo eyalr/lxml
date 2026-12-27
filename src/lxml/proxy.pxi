@@ -387,8 +387,7 @@ cdef int moveNodeToDocument(_Document doc, xmlDoc* c_source_doc,
         if proxy_count == 1 and c_start_node._private is not NULL:
             proxy = getProxy(c_start_node)
             if proxy is not None:
-                if proxy._doc is not doc:
-                    proxy._doc = doc
+                _set_proxy_document(proxy, doc)
             else:
                 fixElementDocument(c_start_node, doc, proxy_count)
         else:
@@ -461,8 +460,7 @@ cdef int fixElementDocument(xmlNode* c_element, _Document doc,
     if c_node._private is not NULL:
         proxy = getProxy(c_node)
         if proxy is not None:
-            if proxy._doc is not doc:
-                proxy._doc = doc
+            _set_proxy_document(proxy, doc)
             proxy_count -= 1
             if proxy_count == 0:
                 return 0

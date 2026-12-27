@@ -122,7 +122,6 @@ cdef class XMLSchema(_Validator):
 
         try:
             if self._add_attribute_defaults:
-                _bulk_change()
                 xmlschema.xmlSchemaSetValidOptions(
                     valid_ctxt, xmlschema.XML_SCHEMA_VAL_VC_I_CREATE)
 
@@ -131,12 +130,16 @@ cdef class XMLSchema(_Validator):
             xmlschema.xmlSchemaSetValidStructuredErrors(
                 valid_ctxt, <xmlerror.xmlStructuredErrorFunc> _receiveError, <void*>self._error_log)
 
-            c_doc = _fakeRootDoc(doc._c_doc, root_node._c_node)
-            with nogil:
-                ret = xmlschema.xmlSchemaValidateDoc(valid_ctxt, c_doc)
             if self._add_attribute_defaults:
-                _bulk_change()
-            _destroyFakeDoc(doc._c_doc, c_doc)
+                _begin_shape_bulk_change(doc, root_node._c_node)
+            try:
+                c_doc = _fakeRootDoc(doc._c_doc, root_node._c_node)
+                with nogil:
+                    ret = xmlschema.xmlSchemaValidateDoc(valid_ctxt, c_doc)
+                _destroyFakeDoc(doc._c_doc, c_doc)
+            finally:
+                if self._add_attribute_defaults:
+                    _end_shape_bulk_change(doc)
         finally:
             xmlschema.xmlSchemaFreeValidCtxt(valid_ctxt)
 

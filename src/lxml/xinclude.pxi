@@ -45,22 +45,25 @@ cdef class XInclude:
             context = None
             c_context = NULL
 
-        self._error_log.connect()
-        if tree.LIBXML_VERSION < 20704 or not c_context:
-            __GLOBAL_PARSER_CONTEXT.pushImpliedContext(context)
-        _bulk_change()
-        with nogil:
-            orig_loader = _register_document_loader()
-            if c_context:
-                result = xinclude.xmlXIncludeProcessTreeFlagsData(
-                    node._c_node, parse_options, c_context)
-            else:
-                result = xinclude.xmlXIncludeProcessTree(node._c_node)
-            _reset_document_loader(orig_loader)
-        _bulk_change()
-        if tree.LIBXML_VERSION < 20704 or not c_context:
-            __GLOBAL_PARSER_CONTEXT.popImpliedContext()
-        self._error_log.disconnect()
+        doc = node._doc
+        _begin_shape_bulk_change(doc, node._c_node)
+        try:
+            self._error_log.connect()
+            if tree.LIBXML_VERSION < 20704 or not c_context:
+                __GLOBAL_PARSER_CONTEXT.pushImpliedContext(context)
+            with nogil:
+                orig_loader = _register_document_loader()
+                if c_context:
+                    result = xinclude.xmlXIncludeProcessTreeFlagsData(
+                        node._c_node, parse_options, c_context)
+                else:
+                    result = xinclude.xmlXIncludeProcessTree(node._c_node)
+                _reset_document_loader(orig_loader)
+            if tree.LIBXML_VERSION < 20704 or not c_context:
+                __GLOBAL_PARSER_CONTEXT.popImpliedContext()
+            self._error_log.disconnect()
+        finally:
+            _end_shape_bulk_change(doc)
 
         if result == -1:
             raise XIncludeError(

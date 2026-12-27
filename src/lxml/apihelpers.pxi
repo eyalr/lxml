@@ -1111,6 +1111,7 @@ cdef int _removeSiblings(xmlNode* c_element, tree.xmlElementType node_type, bint
         if c_node.type == node_type:
             if with_tail:
                 _removeText(c_node.next)
+            _changed(c_node.parent, c_node)
             tree.xmlUnlinkNode(c_node)
             attemptDeallocation(c_node)
         c_node = c_next
@@ -1120,6 +1121,7 @@ cdef int _removeSiblings(xmlNode* c_element, tree.xmlElementType node_type, bint
         if c_node.type == node_type:
             if with_tail:
                 _removeText(c_node.next)
+            _changed(c_node.parent, c_node)
             tree.xmlUnlinkNode(c_node)
             attemptDeallocation(c_node)
         c_node = c_next

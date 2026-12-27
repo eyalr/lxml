@@ -1384,7 +1384,6 @@ cdef class _FeedParser(_BaseParser):
         cdef const_char* c_encoding
         cdef int buffer_len
         cdef int error
-        _bulk_change()
         cdef bint recover = self._parse_options & xmlparser.XML_PARSE_RECOVER
 
         if isinstance(data, bytes):
@@ -1408,6 +1407,10 @@ cdef class _FeedParser(_BaseParser):
         error = 0
         if not self._feed_parser_running:
             context.prepare(set_document_loader=False)
+            if isinstance(context, _SaxParserContext) and (<_SaxParserContext>context)._event_filter:
+                # startDocument clears the reference after associating the parser
+                # with the document. Restore it when reusing a pull parser.
+                (<_SaxParserContext>context)._parser = self
             self._feed_parser_running = 1
             c_filename = (_cstr(self._filename)
                           if self._filename is not None else NULL)
@@ -1494,7 +1497,6 @@ cdef class _FeedParser(_BaseParser):
         the ``feed()`` method.  It should only be called when using the feed
         parser interface, all other usage is undefined.
         """
-        _bulk_change()
         if not self._feed_parser_running:
             raise XMLSyntaxError("no element found",
                                  xmlerror.XML_ERR_INTERNAL_ERROR, 0, 0,
